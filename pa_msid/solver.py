@@ -8,6 +8,8 @@ from typing import NamedTuple
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from .fragmented import fragmented_primal, use_fragmented
+
 
 LOG = logging.getLogger(__name__)
 RIDGE_FLOOR = 1e-5
@@ -29,6 +31,7 @@ class SolverLayout:
     support: torch.Tensor
     # Each bucket contains equal-size, but possibly different, row and target lists.
     buckets: tuple[tuple[torch.Tensor, torch.Tensor], ...]
+    fragment_buckets: tuple[torch.Tensor, ...]
 
 
 def solver_geometry(valid, max_lag=3):
@@ -66,7 +69,12 @@ def prepare_layout(valid, max_lag=3):
         rows, targets = zip(*pairs)
         index_buckets.append((torch.tensor(rows, dtype=torch.long, device=valid.device),
                               torch.tensor(targets, dtype=torch.long, device=valid.device)))
-    return SolverLayout(lag, donor, equations, support, tuple(index_buckets))
+    by_rhs = defaultdict(list)
+    for _, targets in index_buckets:
+        by_rhs[targets.shape[1]].append(targets)
+    fragment_buckets = tuple(torch.cat(chunks) if len(chunks)>1 else chunks[0]
+                             for chunks in by_rhs.values())
+    return SolverLayout(lag, donor, equations, support, tuple(index_buckets), fragment_buckets)
 
 
 def _fit(x, y, source_gate, target_gate, gamma, alpha, beta, steps, need_a, dtype):
@@ -170,7 +178,8 @@ def _gather_and_solve(all_x, all_y, all_sg, all_tg, row, target, absolute,
 
 def decompose(z, gates, valid, gamma, alpha, beta, max_lag=3, steps=5,
               need_coefficients=True, *, group_batch_size=None, layout=None, diagnostics=None,
-              head_batch_size=None, checkpoint_groups=True, checkpoint_min_elements=1 << 20):
+              head_batch_size=None, checkpoint_groups=True, checkpoint_min_elements=1 << 20,
+              fragmented=None):
     """Decompose one unpadded window z[C,P,H,e]. A[h,j,tau-1,i] predicts i.
 
     Pass prepare_layout(valid,max_lag) to reuse discrete masks across layers.
@@ -206,6 +215,12 @@ def decompose(z, gates, valid, gamma, alpha, beta, max_lag=3, steps=5,
         lagged = zz.unfold(1, lag, 1)[:, :p-lag].flip([-1])
         x_all = lagged.permute(1,2,3,0,4).reshape(p-lag,h,e,q)
         g_all = gg.unfold(1,lag,1)[:, :p-lag].flip([-1]).permute(1,0,2).reshape(p-lag,q)
+        if use_fragmented(layout,q,e,fragmented):
+            u,a = fragmented_primal(x_all, zz, g_all, gg, layout, gamma, alpha, beta,
+                                    steps, need_coefficients, dtype, group_batch_size,
+                                    head_batch_size, checkpoint_groups, checkpoint_min_elements,
+                                    diagnostics, RIDGE_FLOOR, BACKWARD_ERROR_LIMIT)
+            return Decomposition(u,a,layout.support,layout.equation_mask)
         u_parts, u_ids, a_parts, a_ids = [], [], [], []
         for bucket_rows, bucket_targets in layout.buckets:
             nrows, ntargets = bucket_rows.shape[1], bucket_targets.shape[1]

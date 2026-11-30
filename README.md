@@ -6,6 +6,8 @@
 
 `pa_msid/model.py` implements the corrected 24-to-256 patch projection, causal channel-independent temporal attention, the zero-preserving diagnostic stream, and both SRSA256 task heads. `pa_msid/solver.py` constructs true lagged designs with per-target supports, calibrates the gated same-coordinate prior, solves the smaller primal/dual SPD system and recovers the final coefficients. The two streams have width 256. The readouts operate at width 512. The default architecture has **24,787,650** trainable parameters. Exact tiling and activation checkpointing bound temporary storage. [Configuration and training contract](docs/METHOD_CONFIG.json)
 
+For wide windows with many distinct missingness patterns, the primal solver reuses per-patch Gram matrices. It sums only the patches present in each target's real equation set and preserves that target's own ridge, prior, five proximal updates and coefficient refit. Automatic routing uses the general solver for dual systems or when the per-head FP32 Gram workspace exceeds 256 MiB. `tests/test_fragmented.py` checks both paths against an independent FP64 reference and checks their gradients.
+
 ```python
 from pa_msid.config import ModelConfig
 from pa_msid.model import PAMSID
