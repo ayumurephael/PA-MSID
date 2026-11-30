@@ -1,0 +1,6 @@
+PA-MSID
+The shared corpus reader, sampling, checkpointing, validation and benchmark adapters
+are adapted from SRSA (https://github.com/ayumurephael/SRSA, revision
+bd09393e2a6049ab3bf5305f9b6dfa8dfa6db03e), distributed under the Apache License 2.0.
+The training objective and model loader target PA-MSID. No training data,
+third-party benchmark datasets, credentials or checkpoints are distributed here.

@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pa-msid"
+version = "1.0.0"
+description = "Prior-anchored and DOF-bounded structural intervention decomposition for multivariate time series"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.5", "numpy>=1.25", "scipy>=1.11", "scikit-learn>=1.4", "pandas>=2.0", "requests>=2.30"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+industrial = ["openpyxl>=3.1", "xlrd>=2.0"]
+benchmarks = ["statsmodels>=0.14", "matplotlib>=3.7", "tqdm>=4.66"]
+replay = ["numba>=0.60", "PyWavelets>=1.4"]
+
+[project.scripts]
+pa-msid-train = "pa_msid.train:main"
+pa-msid-evaluate = "shifted_attention.evaluation.__main__:main"
+pa-msid-pairs = "pa_msid.pairs:main"
+
+[tool.setuptools.packages.find]
+include = ["pa_msid*", "shifted_attention*"]
+
+[tool.setuptools.package-data]
+"shifted_attention.evaluation" = ["*.json", "*.csv"]

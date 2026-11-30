@@ -1,0 +1,146 @@
+{
+  "spec_version": "pa-msid-method-v1",
+  "architecture_id": "pa-msid-v1",
+  "kind": "implementation-specification",
+  "base_revision": "ayumurephael/SRSA@bd09393e2a6049ab3bf5305f9b6dfa8dfa6db03e",
+  "model": {
+    "patch_width": 8,
+    "stream_width": 256,
+    "final_width": 512,
+    "encoder_layers": 8,
+    "share_layers": false,
+    "temporal_heads": 8,
+    "decomposition_heads": 8,
+    "head_width": 32,
+    "readout_heads": 8,
+    "readout_head_width": 64,
+    "ffn_multiplier": 4,
+    "dropout": 0,
+    "layernorm_eps": 0.00001,
+    "max_lag": 3,
+    "fista_steps": 5,
+    "root_seeds": 4,
+    "point_seeds": 2,
+    "diagnostic_ffn_bias": false,
+    "diagnostic_layernorm_bias": false,
+    "diagnostic_state_update": "R = patch_valid * (R_prev + FFN_r(LN_scale_only(concat(U_heads) @ W_O)))",
+    "add_projected_shock_directly": false,
+    "structural_projection_bias": false,
+    "merge_projection_bias": false,
+    "gate_bias": false,
+    "gate_weight_init": 0,
+    "alpha_min": 0.25,
+    "alpha_init": 1,
+    "lambda1_init": 0.5,
+    "gamma_init": 1,
+    "rho_ridge": 0.00001,
+    "ridge_floor": 0.00001,
+    "prox_boundary": "zero_at_or_below_threshold",
+    "estimated_parameters": 24787650
+  },
+  "inputs": {
+    "axis_order": "B,T,N",
+    "row_padding": "right",
+    "patch_valid": "any observed and channel_valid and row_valid",
+    "clock": "elapsed physical ticks from first true row, divided by fixed base tick (corpus: 1) and patch_width; mean over true rows in patch",
+    "normalization": "sster-prefix64-median-iqr-clip30-v1 for corpus; frozen benchmark protocol for external recordings",
+    "normalizer_scale": "no observed reference or IQR < 0.001 -> 1; otherwise max(0.001, IQR / 1.349)",
+    "normalizer_fallback_tsad": "if no protocol reference, per-window max(0,window_start-512):window_start",
+    "normalizer_fallback_rca": "if no protocol reference, max(0,event_start-512):event_start fixed across all windows of that event",
+    "causal_time_diagonal": true
+  },
+  "decomposition": {
+    "solve_backward_error_fp32_limit": 0.0001,
+    "on_solve_check_failure": "rebuild from head features in FP64, reject nonfinite or out-of-tolerance result",
+    "lag_eff": "min(max_lag, max(0, P_sample-1))",
+    "column_order": "j*lag_eff+(tau-1)",
+    "row_order": "ascending target patch, then feature",
+    "keep_self_lags": true,
+    "pad_unsupported_u": 0,
+    "groups": "exact identical target equation support within window",
+    "solver": "Cholesky of smaller of q*q and m*m per window/head/layer/support-group",
+    "base_solver_dtype": "float32",
+    "on_numerical_failure": "reconstruct and refactor same group in float64; fail if still invalid",
+    "rho_weight": "squared target gate",
+    "fit_gradient": "unrolled through data-dependent prior, ridge, factorization and exactly K prox steps",
+    "coefficient_return": "anchor + refinement evaluated at U_K",
+    "default_return_coefficients_in_eval": false
+  },
+  "losses": {
+    "task_weights": {
+      "root_bce": 1,
+      "point_bce": 1,
+      "healthy_preprojection_scalar_mse": 0.1,
+      "paired_supported_coefficient_mse": 0.1
+    },
+    "masked_reconstruction": false,
+    "root_bce": "only original windows",
+    "point_bce": "only original windows",
+    "normal": "one healthy pass per original anchor (original if healthy, aligned clean companion otherwise)",
+    "invariance": "abnormal anchors only with valid same-mechanism certificate and simultaneous supported target/donor patch coordinates",
+    "teacher_stop_gradient": "A_K only",
+    "reduction": "separate sums / global counts over six ranks and all microbatches; skip empty task"
+  },
+  "train": {
+    "synthetic_profile": "sster-direct-state-20261125-v1",
+    "edition": "round1-1680k-v1",
+    "train_windows": 1680000,
+    "selection_windows": 168000,
+    "calibration_windows": 168000,
+    "synthetic_test_windows": 336000,
+    "anchor_steps": 30000,
+    "global_anchor_batch": 24,
+    "scheduled_anchor_windows": 720000,
+    "gpus": 6,
+    "microbatch_per_rank": 1,
+    "grad_accumulation": 4,
+    "seed": 17,
+    "confirmation_seeds": [
+      29,
+      43
+    ],
+    "lr_peak": 0.0003,
+    "lr_end": 0.00003,
+    "warmup_steps": 3000,
+    "adamw_betas": [
+      0.9,
+      0.95
+    ],
+    "adamw_eps": 1e-8,
+    "weight_decay": 0.05,
+    "clip_grad_norm": 1,
+    "selection_steps": [
+      8000,
+      16000,
+      24000,
+      30000
+    ],
+    "recovery_interval": 1000,
+    "selection_metric": "(rankable-window mAP + pooled point AP)/2",
+    "eval_microbatch_per_rank": 2,
+    "strict_checkpoint_architecture": true,
+    "post_selection": "full calibration then synthetic test at best",
+    "parameter_initialization": "Xavier uniform affine; zero biases; zero final correction; PMA seeds normal std=0.02; LayerNorm scale one"
+  },
+  "evaluation": {
+    "tsb": {
+      "width": 2048,
+      "stride": 1024,
+      "univariate": 350,
+      "multivariate": 180
+    },
+    "timercd": {
+      "width": 5000,
+      "stride": 2500,
+      "univariate": 700,
+      "multivariate": 68
+    },
+    "event_rca": {
+      "width": 512,
+      "stride": 128,
+      "aggregation": "max valid per-candidate probability"
+    },
+    "overlap_anomaly": "mean valid logit then sigmoid",
+    "refit_target_parameters": false
+  }
+}
