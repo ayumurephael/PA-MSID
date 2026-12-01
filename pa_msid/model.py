@@ -58,31 +58,21 @@ def structural_counts(observed, row_valid, channel_valid, is_fault, mechanism_ok
         obs = observed[b, :rows] & channel_valid[b] & row_valid[b, :rows, None]
         v = F.pad(obs.T, (0, (-rows) % w)).reshape(obs.shape[1], (rows+w-1)//w, w).any(-1)
         _, _, equations, support = solver_geometry(v, cfg.max_lag)
-        n_normal += equations.sum() * (cfg.blocks * width)
+        n_normal += equations.sum() * (cfg.structural_depth * width)
         if bool(is_fault[b]) and bool(mechanism_ok[b]):
-            n_inv += support.sum() * (cfg.blocks * heads)
+            n_inv += support.sum() * (cfg.structural_depth * heads)
     return n_normal, n_inv
 
 
-class PAEncoderBlock(nn.Module):
+class TemporalBlock(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
         width = config.stream_width
-        heads = config.decomposition_heads
         self.time_norm = nn.LayerNorm(width)
         self.time_attention = MultiHeadAttention(width, config.temporal_heads)
         self.time_ff_norm = nn.LayerNorm(width)
         self.time_ff = feed_forward(width)
-        self.struct_norm = nn.LayerNorm(width)
-        self.z_proj = StateLinear(width, width, bias=False)
-        self.gate = nn.Parameter(torch.zeros(width))
-        self.gamma_raw = nn.Parameter(torch.full((heads,), math.log(math.expm1(1.0))))
-        self.alpha_raw = nn.Parameter(torch.full((heads,), math.log(math.expm1(0.75))))
-        self.beta_raw = nn.Parameter(torch.full((heads,), math.log(math.expm1(0.5))))
-        self.innovation_proj = StateLinear(width, width, bias=False)
-        self.diag_norm = nn.LayerNorm(width, bias=False)
-        self.diag_ff = feed_forward(width, bias=False)
 
     def temporal(self, states, valid):
         """states: [views, channels, patches, width]; one acquisition mask per pair."""
@@ -92,6 +82,25 @@ class PAEncoderBlock(nn.Module):
         context = self.time_attention(x, x, mask, mask, self.config.source_chunk_size, causal=True)
         states = masked_rows(states + context.reshape_as(states), visible)
         return masked_rows(states + self.time_ff(self.time_ff_norm(states)), visible)
+
+    def forward(self, states, valid):
+        return self.temporal(states, valid)
+
+
+class PAEncoderBlock(TemporalBlock):
+    def __init__(self, config):
+        super().__init__(config)
+        width = config.stream_width
+        heads = config.decomposition_heads
+        self.struct_norm = nn.LayerNorm(width)
+        self.z_proj = StateLinear(width, width, bias=False)
+        self.gate = nn.Parameter(torch.zeros(width))
+        self.gamma_raw = nn.Parameter(torch.full((heads,), math.log(math.expm1(1.0))))
+        self.alpha_raw = nn.Parameter(torch.full((heads,), math.log(math.expm1(0.75))))
+        self.beta_raw = nn.Parameter(torch.full((heads,), math.log(math.expm1(0.5))))
+        self.innovation_proj = StateLinear(width, width, bias=False)
+        self.diag_norm = nn.LayerNorm(width, bias=False)
+        self.diag_ff = feed_forward(width, bias=False)
 
     def forward(self, states, diagnostic, valid, *, layout, collect, eligible):
         cfg = self.config
@@ -109,7 +118,8 @@ class PAEncoderBlock(nn.Module):
             return decompose(z[view], gates[view], valid, gamma, alpha, beta,
                              cfg.max_lag, cfg.fista_steps, eligible,
                              group_batch_size=cfg.group_batch_size, layout=layout,
-                             head_batch_size=cfg.head_batch_size, diagnostics=solver_stats)
+                             head_batch_size=cfg.head_batch_size, diagnostics=solver_stats,
+                             solver_kind=cfg.solver_kind)
 
         factual = solve(0)
         projected = self.innovation_proj(factual.innovation.flatten(-2))
@@ -159,7 +169,11 @@ class PAMSID(nn.Module):
         self.config = cfg = config or ModelConfig()
         w, s, d = cfg.patch_width, cfg.stream_width, cfg.final_width
         self.tokenizer = CorrectedProjection(3*w, s)
-        self.blocks = nn.ModuleList(PAEncoderBlock(cfg) for _ in range(cfg.blocks))
+        layers = cfg.decomposition_layers
+        self.blocks = nn.ModuleList(
+            PAEncoderBlock(cfg) if layers is None or number in layers else TemporalBlock(cfg)
+            for number in range(1, cfg.blocks + 1)
+        )
         self.t_final = nn.LayerNorm(s)
         self.c_final = nn.LayerNorm(s, bias=False)
         self.root_pool = SeedPool(d, cfg.readout_heads, cfg.root_seeds)
@@ -286,8 +300,11 @@ class PAMSID(nn.Module):
                 views.append(clean_tokens[idx][channels, :patches])
             states = torch.stack(views)
             diagnostic = torch.zeros_like(factual)
-            layout = prepare_layout(visible, cfg.max_lag)
+            layout = prepare_layout(visible, cfg.max_lag, solver_kind=cfg.solver_kind)
             for block in self.blocks:
+                if not isinstance(block, PAEncoderBlock):
+                    states = self._run(block, states, visible, rematerialize=cfg.checkpoint_blocks)
+                    continue
                 fn = partial(block, layout=layout, collect=collect_training,
                              eligible=fault_flags[idx] and mechanism_flags[idx])
                 states, diagnostic, n, i, factors, retries = self._run(

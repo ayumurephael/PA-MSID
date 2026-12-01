@@ -225,7 +225,13 @@ def prior_indices(table, seed, budget, cursor):
 
 
 def check_checkpoint_contract(saved, contract):
-    if saved["contract"]!=contract:
+    # Releases prior to the sparse-layer experiments always used the all-layer original solver.
+    saved_contract = dict(saved["contract"])
+    old_config = dict(saved_contract["model_config"])
+    old_config.setdefault("solver_kind", "original")
+    old_config.setdefault("decomposition_layers", None)
+    saved_contract["model_config"] = old_config
+    if saved_contract!=contract:
         raise ValueError("checkpoint resume contract differs from saved data, schedule, world or architecture")
 
 
@@ -495,8 +501,9 @@ def training_config(args):
                            readout_heads=2, patch_width=4)
     else:
         cfg = ModelConfig()
-    overrides = {key:getattr(args,key) for key in ("head_batch_size","group_batch_size","patch_chunk_size")
-                 if getattr(args,key) is not None}
+    overrides = {key: getattr(args,key) for key in (
+        "head_batch_size","group_batch_size","patch_chunk_size","solver_kind","decomposition_layers"
+    ) if getattr(args,key,None) is not None}
     return replace(cfg, **overrides)
 
 
@@ -535,6 +542,15 @@ def output_lock(directory):
         yield
 
 
+def parse_decomposition_layers(value):
+    if value == "all":
+        return None
+    try:
+        return tuple(int(part) for part in value.split(","))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("use all or comma-separated one-based indices such as 4,8") from error
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset",type=Path)
@@ -552,6 +568,9 @@ def main():
     parser.add_argument("--head-batch-size",type=int,help="Exact solver tiling for shared GPUs")
     parser.add_argument("--group-batch-size",type=int,help="Number of equal-size support groups per solve batch")
     parser.add_argument("--patch-chunk-size",type=int,help="Number of patches per exact point-head tile")
+    parser.add_argument("--solver-kind", choices=("original","shared_huber"), default="original")
+    parser.add_argument("--decomposition-layers", type=parse_decomposition_layers,
+                        help="Temporal layers performing structural decomposition, e.g. 4,8 (default: all)")
     parser.add_argument("--device",choices=("cuda","cpu"),default="cuda")
     parser.add_argument("--balance-ranks",action=argparse.BooleanOptionalAction,default=True)
     parser.add_argument("--resume",action="store_true")

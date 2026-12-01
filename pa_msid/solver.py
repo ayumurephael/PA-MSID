@@ -9,6 +9,7 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 from .fragmented import fragmented_primal, use_fragmented
+from .shared_huber import shared_huber
 
 
 LOG = logging.getLogger(__name__)
@@ -32,6 +33,8 @@ class SolverLayout:
     # Each bucket contains equal-size, but possibly different, row and target lists.
     buckets: tuple[tuple[torch.Tensor, torch.Tensor], ...]
     fragment_buckets: tuple[torch.Tensor, ...]
+    # None denotes the full lag timeline. Other rows have no target equations.
+    union_rows: torch.Tensor | None
 
 
 def solver_geometry(valid, max_lag=3):
@@ -53,9 +56,15 @@ def solver_geometry(valid, max_lag=3):
     return lag, donor, equations, support
 
 
-def prepare_layout(valid, max_lag=3):
+def prepare_layout(valid, max_lag=3, *, solver_kind="original"):
     """Reusable for all layers/views with exactly the same acquisition geometry."""
     lag, donor, equations, support = solver_geometry(valid, max_lag)
+    if solver_kind == "shared_huber":
+        rows = equations[:,lag:].any(0).nonzero().flatten()
+        return SolverLayout(lag, donor, equations, support, (), (),
+                            None if rows.numel() == donor.shape[0] else rows)
+    if solver_kind != "original":
+        raise ValueError(f"unknown PA-MSID solver: {solver_kind}")
     groups = defaultdict(list)
     for target, present in enumerate(equations[:, lag:].detach().cpu().tolist()):
         rows = tuple(index for index, keep in enumerate(present) if keep)
@@ -74,7 +83,11 @@ def prepare_layout(valid, max_lag=3):
         by_rhs[targets.shape[1]].append(targets)
     fragment_buckets = tuple(torch.cat(chunks) if len(chunks)>1 else chunks[0]
                              for chunks in by_rhs.values())
-    return SolverLayout(lag, donor, equations, support, tuple(index_buckets), fragment_buckets)
+    union = sorted({row for rows in groups for row in rows})
+    union_rows = (None if len(union) == donor.shape[0] else
+                  torch.tensor(union, device=valid.device, dtype=torch.long))
+    return SolverLayout(lag, donor, equations, support, tuple(index_buckets), fragment_buckets,
+                        union_rows)
 
 
 def _fit(x, y, source_gate, target_gate, gamma, alpha, beta, steps, need_a, dtype):
@@ -179,13 +192,15 @@ def _gather_and_solve(all_x, all_y, all_sg, all_tg, row, target, absolute,
 def decompose(z, gates, valid, gamma, alpha, beta, max_lag=3, steps=5,
               need_coefficients=True, *, group_batch_size=None, layout=None, diagnostics=None,
               head_batch_size=None, checkpoint_groups=True, checkpoint_min_elements=1 << 20,
-              fragmented=None):
+              fragmented=None, solver_kind="original"):
     """Decompose one unpadded window z[C,P,H,e]. A[h,j,tau-1,i] predicts i.
 
     Pass prepare_layout(valid,max_lag) to reuse discrete masks across layers.
     The caller should leave CUDA FP32 matrix multiplication at IEEE precision
     during solver forward *and* backward. Autocast is disabled internally.
     """
+    if solver_kind not in ("original", "shared_huber"):
+        raise ValueError(f"unknown PA-MSID solver: {solver_kind}")
     if z.ndim != 4 or valid.shape != z.shape[:2] or gates.shape != valid.shape:
         raise ValueError("expected z[C,P,H,e], gates and valid[C,P]")
     c, p, h, e = z.shape
@@ -197,17 +212,19 @@ def decompose(z, gates, valid, gamma, alpha, beta, max_lag=3, steps=5,
         raise ValueError("group_batch_size must be positive")
     dtype = torch.float64 if z.dtype == torch.float64 else torch.float32
     if layout is None:
-        layout = prepare_layout(valid, max_lag)
+        layout = prepare_layout(valid, max_lag, solver_kind=solver_kind)
     lag = layout.lag
     if layout.equation_mask.shape != (c,p) or lag != min(max_lag,max(0,p-1)):
         raise ValueError("incompatible solver layout")
     q = lag*c
     # Empty reductions produce exact, differentiable zeros even for masked NaN sentinels.
     zero = sum(t.reshape(-1)[:0].sum().to(dtype) for t in (z,gates,gamma,alpha,beta))
-    if not layout.buckets:
+    if not lag or not c or (layout.union_rows is not None and not layout.union_rows.numel()):
         return Decomposition(z.new_zeros((c,p,h,e), dtype=dtype)+zero,
                              z.new_zeros((h,c,lag,c), dtype=dtype)+zero if need_coefficients else None,
                              layout.support, layout.equation_mask)
+    if solver_kind == "original" and not layout.buckets:
+        raise ValueError("original solver requires a grouped layout")
     with torch.autocast(device_type=z.device.type, enabled=False):
         zz = torch.where(valid[:,:,None,None], z, 0.)
         gg = torch.where(valid, gates, 0.)
@@ -215,6 +232,12 @@ def decompose(z, gates, valid, gamma, alpha, beta, max_lag=3, steps=5,
         lagged = zz.unfold(1, lag, 1)[:, :p-lag].flip([-1])
         x_all = lagged.permute(1,2,3,0,4).reshape(p-lag,h,e,q)
         g_all = gg.unfold(1,lag,1)[:, :p-lag].flip([-1]).permute(1,0,2).reshape(p-lag,q)
+        if solver_kind == "shared_huber":
+            u, a = shared_huber(x_all, zz, g_all, gg, layout, gamma, alpha, beta,
+                                steps, need_coefficients, dtype, head_batch_size,
+                                checkpoint_groups, checkpoint_min_elements, diagnostics,
+                                RIDGE_FLOOR, BACKWARD_ERROR_LIMIT)
+            return Decomposition(u, a, layout.support, layout.equation_mask)
         if use_fragmented(layout,q,e,fragmented):
             u,a = fragmented_primal(x_all, zz, g_all, gg, layout, gamma, alpha, beta,
                                     steps, need_coefficients, dtype, group_batch_size,

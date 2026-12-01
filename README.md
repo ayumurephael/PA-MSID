@@ -52,6 +52,23 @@ The recipe runs **30,000 optimizer updates** with 6 ranks, one factual window pe
 
 Recoverable snapshots are written every 1,000 steps. Full selection at 8k, 16k, 24k and 30k uses the arithmetic mean of rankable-window root mAP and pooled point AP, with earlier checkpoints winning exact ties. The selected weights are calibrated on the independent calibration half and evaluated on the synthetic test split. `run.json`, `step-*.pt`, `latest.pt`, `best.pt`, `selection-*.json`, `calibration.json`, `synthetic-test.json` and `complete.json` record the run. Keep model weights, source, dataset manifests, pair protocol and the optimizer/sampling contract together when resuming.
 
+## Shared-preconditioner experiments
+
+`--solver-kind shared_huber` fits the same penalized Huber objective on each target's actual equations, using a single factor per head, decomposition layer, window and factual/healthy view. Each target keeps its own prior and ridge. The shared factor uses the union of usable patches and the largest target ridge. The smaller primal or dual system is chosen at runtime. Five accelerated updates return the last extrapolated-residual group shrinkage and its accompanying coefficient update. On a common equation support this reproduces the original finite-step outputs. Different supports can give different five-step outputs.
+
+All eight temporal blocks execute in each variant. `--decomposition-layers 2,4,6,8` or `--decomposition-layers 4,8` selects the blocks that add innovations to the diagnostic stream. Both structural losses are normalized over the selected blocks. Existing checkpoints use the original solver on all layers by default. An optimized architecture needs its own output directory and training contract.
+
+```bash
+# Example training configuration for a new experiment; choose a fresh OUTPUT.
+bash scripts/train-six-gpu.sh --solver-kind shared_huber --decomposition-layers 4,8
+# Six-rank paired timing trial, without writing checkpoints.
+torchrun --standalone --nproc_per_node=6 scripts/benchmark_optimization.py \
+    --variant shared2 --dataset "$CORPUS" --pair-cache "$PAIR_CACHE" \
+    --warmup-steps 1 --steps 6 --output /path/to/study/shared2.jsonl
+# Independent FP64 joint-objective certificates on small problems.
+PYTHONPATH=. python scripts/audit_shared_objective.py --output /path/to/study/objective.json
+```
+
 ## Testing and external evaluation
 
 ```bash

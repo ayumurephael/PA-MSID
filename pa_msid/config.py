@@ -25,6 +25,8 @@ class ModelConfig:
     head_batch_size: int | None = None
     checkpoint_blocks: bool = True
     checkpoint_decoder: bool = True
+    solver_kind: str = "original"
+    decomposition_layers: tuple[int, ...] | None = None
 
     def __post_init__(self):
         if self.architecture_id != ARCHITECTURE_ID:
@@ -34,6 +36,17 @@ class ModelConfig:
                  self.max_lag, self.fista_steps, self.source_chunk_size, self.patch_chunk_size)
         if any(type(size) is not int or size <= 0 for size in sizes):
             raise ValueError("Dimensions, heads, lags, steps and chunk sizes must be positive integers")
+        if self.solver_kind not in ("original", "shared_huber"):
+            raise ValueError("solver_kind must be original or shared_huber")
+        if self.decomposition_layers is not None:
+            if not isinstance(self.decomposition_layers, (list, tuple)):
+                raise ValueError("decomposition_layers must be a sequence of one-based layer indices")
+            layers = tuple(self.decomposition_layers)
+            if (not layers or any(type(i) is not int or not 1 <= i <= self.blocks for i in layers)
+                    or tuple(sorted(set(layers))) != layers):
+                raise ValueError("decomposition_layers must contain increasing unique indices in 1..blocks")
+            all_layers = tuple(range(1, self.blocks + 1))
+            object.__setattr__(self, "decomposition_layers", None if layers == all_layers else layers)
         if self.group_batch_size is not None and (type(self.group_batch_size) is not int or self.group_batch_size < 1):
             raise ValueError("group_batch_size must be None or positive")
         if self.head_batch_size is not None and (type(self.head_batch_size) is not int or self.head_batch_size < 1):
@@ -47,6 +60,10 @@ class ModelConfig:
     @property
     def final_width(self):
         return 2 * self.stream_width
+
+    @property
+    def structural_depth(self):
+        return self.blocks if self.decomposition_layers is None else len(self.decomposition_layers)
 
     def to_dict(self):
         return asdict(self)
