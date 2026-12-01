@@ -59,8 +59,11 @@ Recoverable snapshots are written every 1,000 steps. Full selection at 8k, 16k, 
 All eight temporal blocks execute in each variant. `--decomposition-layers 2,4,6,8` or `--decomposition-layers 4,8` selects the blocks that add innovations to the diagnostic stream. Both structural losses are normalized over the selected blocks. Existing checkpoints use the original solver on all layers by default. An optimized architecture needs its own output directory and training contract.
 
 ```bash
-# Example training configuration for a new experiment; choose a fresh OUTPUT.
-bash scripts/train-six-gpu.sh --solver-kind shared_huber --decomposition-layers 4,8
+# Use separate checkpoint directories for the two training processes.
+OUTPUT=/path/to/shared4 bash scripts/train-shared-six-gpu.sh shared4
+OUTPUT=/path/to/shared2 bash scripts/train-shared-six-gpu.sh shared2
+# Inspect the six-rank plan, or append --resume to a training command above.
+bash scripts/train-shared-six-gpu.sh shared2 --print-plan
 # Six-rank paired timing trial, without writing checkpoints.
 torchrun --standalone --nproc_per_node=6 scripts/benchmark_optimization.py \
     --variant shared2 --dataset "$CORPUS" --pair-cache "$PAIR_CACHE" \
